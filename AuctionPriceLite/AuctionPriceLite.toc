@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: AuctionPriceLite
+## Category: Auction House
+## Notes: Scan the auction house and show the lowest recorded buyout in item tooltips.
+## Version: 0.2.3
+## SavedVariables: AuctionPriceLiteDB
+## X-License: GPL-3.0-or-later
+
+Core.lua
