@@ -9,8 +9,22 @@ House on demand and adds a single buyout line to item tooltips.
 3. Open the Auction House and click **Scan Prices** just left of **Filter**
    on the **Buy** tab. Leave the window open until the scan completes.
 4. Hover an item in your bags or open its chat link to see **AH buyout (each)**.
-   When you hover a stack, the same line also shows the total for that stack.
+   When the price matches the cheapest scanned tier, the same line shows
+   how many units were available there. Hovering a bag stack also shows its
+   total on that line. Hold **Shift** for bulk and historical prices.
    Type `/aplite status` to see the scan time and item count.
+
+The stack total uses the cheapest scanned listings first and shows a shortfall
+if they cannot fill the stack. If there is no scan with stock data yet, a tilde
+marks the estimate calculated from the saved per-item price.
+With **Shift**, **Buy 1,000** shows the total and average per unit when the scan
+found at least 1,000 units. Estimates from a scan assume you can buy the required
+number of units. Current listings and purchase quantities can differ.
+
+**Typical ask** is the median of the daily asking-price medians from the last
+seven UTC days. Each day uses the latest full scan and weights its prices by
+listed quantity. The line appears after the item has prices on at least three
+scan days.
 
 The tooltip shows the lowest listed buyout per item observed in a full scan or
 an Auction House lookup. Commodity prices are recorded from the Buy tab search
@@ -23,15 +37,21 @@ Direct lookups use the per-item buyout returned by the Auction House. Listings
 with only a bid are excluded. Prices are tracked by item ID, so gear variants
 with the same ID share a price.
 
-A completed full scan also saves a quantity-weighted average asking price
-for each item. WritCrateLite uses these averages to estimate completion costs.
-Existing scans and individual lookups still supply minimum prices. Run a new
-full scan to populate the averages.
+A completed full scan also saves the quantity at each unit price and the
+quantity-weighted average asking price. WritCrateLite estimates completion
+costs using only the cheapest scanned units needed for the order. Run a new
+full scan after updating to capture stock. Individual lookups continue to
+update the tooltip price without changing the full-scan estimates or history.
 
 Other addons can read the active market with
 `AuctionPriceLite.GetItemPrice(itemID)` (minimum, full-scan average in copper)
-and `AuctionPriceLite.GetScanTime()` (timestamp and whether averages were saved).
+and `AuctionPriceLite.GetScanTime()` (timestamp, whether averages were saved, and
+whether stock was saved).
 Either price can be unavailable.
+`AuctionPriceLite.GetItemCost(itemID, quantity)` returns the estimated total
+in copper and the quantity found, up to the requested quantity. A shortfall
+returns a nil cost and the quantity found. Markets without a full stock scan
+return neither value.
 `EventRegistry` emits `AuctionPriceLite.PricesChanged` after market changes,
 completed scans and lookup updates.
 
