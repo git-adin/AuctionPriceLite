@@ -3,11 +3,58 @@ local auctionHouse = C_AuctionHouse
 local events = CreateFrame("Frame")
 local scanCooldown = 15 * 60
 local rowsPerFrame = 1000
+local bulkQuantity = 1000
+local scanHistoryDays = 7
+local minTypicalDays = 3
+local pricedTooltips = {}
 local database, marketKey, scan, scanButton
 local pricesChanged = "AuctionPriceLite.PricesChanged"
 
 local function CurrentSnapshot()
     return database and marketKey and database.snapshots[marketKey]
+end
+
+local function ScanDay(timestamp)
+    return math.floor(timestamp / 86400)
+end
+
+local function KeepScanMedians(market, timestamp, medians)
+    local previous = database.snapshots[market]
+    local today = ScanDay(timestamp)
+    local history = {}
+    for day, prices in pairs(previous and previous.dailyMedians or {}) do
+        if day > today - scanHistoryDays and day < today then
+            history[day] = prices
+        end
+    end
+    history[today] = medians
+    return history
+end
+
+local function TypicalAsk(snapshot, itemID)
+    if not snapshot.dailyMedians then return end
+    local today = ScanDay(GetServerTime())
+    local samples = {}
+    for day, prices in pairs(snapshot.dailyMedians) do
+        local price = prices[itemID]
+        if price and day > today - scanHistoryDays and day <= today then
+            samples[#samples + 1] = price
+        end
+    end
+    if #samples < minTypicalDays then return end
+    table.sort(samples)
+    return (samples[math.floor((#samples + 1) / 2)] + samples[math.ceil((#samples + 1) / 2)]) / 2
+end
+
+local function MedianTierPrice(tiers, quantity)
+    local lowerMiddle = math.floor((quantity + 1) / 2)
+    local upperMiddle = math.ceil((quantity + 1) / 2)
+    local cumulative, lowerPrice = 0, nil
+    for _, tier in ipairs(tiers) do
+        cumulative = cumulative + tier[2]
+        if cumulative >= lowerMiddle then lowerPrice = lowerPrice or tier[1] end
+        if cumulative >= upperMiddle then return (lowerPrice + tier[1]) / 2 end
+    end
 end
 
 -- Prices are in copper. Older snapshots and lookup-only items lack a full-scan average.
@@ -20,7 +67,26 @@ AuctionPriceLite = {
     GetScanTime = function()
         local snapshot = CurrentSnapshot()
         if not snapshot then return end
-        return snapshot.scannedAt, snapshot.averages ~= nil
+        return snapshot.scannedAt, snapshot.averages ~= nil, snapshot.stock ~= nil
+    end,
+    -- Return the cost in copper and the quantity found, capped at the request.
+    -- No return values means the active market has no quantity data yet.
+    GetItemCost = function(itemID, quantity)
+        local snapshot = CurrentSnapshot()
+        if not snapshot or not snapshot.stock then return end
+        if type(quantity) ~= "number" or quantity <= 0 or quantity >= math.huge
+            or quantity ~= math.floor(quantity) then return end
+
+        local tiers = snapshot.stock[itemID]
+        if not tiers then return nil, 0 end
+        local cost, found = 0, 0
+        for _, tier in ipairs(tiers) do
+            local take = math.min(quantity - found, tier[2])
+            cost = cost + tier[1] * take
+            found = found + take
+            if found == quantity then return cost, found end
+        end
+        return nil, found
     end,
 }
 
@@ -85,14 +151,17 @@ local function ProcessRows()
         if buyout and buyout > 0 and quantity and quantity > 0 and itemID and itemID > 0 then
             local minimum = scan.prices[itemID]
             -- The API returns the total stack buyout in copper.
-            local unitPrice = math.ceil(buyout / quantity)
+            local rate = buyout / quantity
+            local unitPrice = math.ceil(rate)
             local volume = scan.volume[itemID]
             if volume then
                 volume.buyout = volume.buyout + buyout
                 volume.quantity = volume.quantity + quantity
             else
-                scan.volume[itemID] = { buyout = buyout, quantity = quantity }
+                volume = { buyout = buyout, quantity = quantity, rates = {} }
+                scan.volume[itemID] = volume
             end
+            volume.rates[rate] = (volume.rates[rate] or 0) + quantity
             if not minimum then
                 scan.items = scan.items + 1
             end
@@ -109,13 +178,22 @@ local function ProcessRows()
     if scan.skipped > 0 and scan.items == 0 then
         Print("The scan returned incomplete prices. Try again when the cooldown ends.")
     else
-        local averages = {}
+        local averages, stock, medians = {}, {}, {}
         for itemID, volume in pairs(scan.volume) do
             averages[itemID] = volume.buyout / volume.quantity
+            local tiers = {}
+            for rate, quantity in pairs(volume.rates) do
+                tiers[#tiers + 1] = { rate, quantity }
+            end
+            table.sort(tiers, function(a, b) return a[1] < b[1] end)
+            stock[itemID] = tiers
+            medians[itemID] = MedianTierPrice(tiers, volume.quantity)
         end
         database.snapshots[scan.market] = {
             prices = scan.prices,
             averages = averages,
+            stock = stock,
+            dailyMedians = KeepScanMedians(scan.market, scan.receivedAt, medians),
             count = scan.items,
             scannedAt = scan.receivedAt,
         }
@@ -266,20 +344,50 @@ local function GetHoveredStackCount(tooltip, itemID)
     return item.stackCount
 end
 
+local function FormatPrice(copper)
+    return C_CurrencyInfo.GetCoinTextureString(math.floor(copper + 0.5))
+end
+
+local function AddBulkPrices(tooltip, snapshot, itemID)
+    local bulkCost = AuctionPriceLite.GetItemCost(itemID, bulkQuantity)
+    if bulkCost then
+        tooltip:AddDoubleLine("Buy 1,000", ("%s (~%s each)"):format(FormatPrice(bulkCost),
+            FormatPrice(bulkCost / bulkQuantity)))
+    end
+    local typical = TypicalAsk(snapshot, itemID)
+    if typical then tooltip:AddDoubleLine("Typical ask", FormatPrice(typical) .. " each") end
+end
+
 local function AddTooltipPrice(tooltip, data)
     if tooltip ~= GameTooltip and tooltip ~= ItemRefTooltip then return end
     if not data or issecretvalue(data) or issecretvalue(data.id) or type(data.id) ~= "number" then return end
     if tooltip:GetPrimaryTooltipData() ~= data then return end
-    local price = AuctionPriceLite.GetItemPrice(data.id)
+    local snapshot = CurrentSnapshot()
+    local price = snapshot and snapshot.prices[data.id]
     if not price then return end
 
-    local text = C_CurrencyInfo.GetCoinTextureString(price)
+    local text = FormatPrice(price)
     local quantity = GetHoveredStackCount(tooltip, data.id)
     if not issecretvalue(quantity) and quantity and quantity > 1 then
-        local total = C_CurrencyInfo.GetCoinTextureString(price * quantity)
-        text = ("%s  (%d for %s)"):format(text, quantity, total)
+        local cost, found = AuctionPriceLite.GetItemCost(data.id, quantity)
+        if cost then
+            text = ("%s (%d for %s)"):format(text, quantity, FormatPrice(cost))
+        elseif found then
+            text = ("%s (%d short for %d)"):format(text, quantity - found, quantity)
+        else
+            text = ("%s (%d for ~%s)"):format(text, quantity, FormatPrice(price * quantity))
+        end
+    end
+    local tiers = snapshot.stock and snapshot.stock[data.id]
+    local cheapest = tiers and tiers[1]
+    if cheapest and math.ceil(cheapest[1]) == price then
+        text = ("%s · %d available"):format(text, cheapest[2])
     end
     tooltip:AddDoubleLine("AH buyout (each)", text, 0.39, 0.84, 0.73, 1, 1, 1)
+    if snapshot.stock then
+        pricedTooltips[tooltip] = data
+        if IsShiftKeyDown() then AddBulkPrices(tooltip, snapshot, data.id) end
+    end
 end
 
 local function HandleSlashCommand(input)
@@ -301,6 +409,7 @@ local function HandleSlashCommand(input)
 end
 
 events:RegisterEvent("ADDON_LOADED")
+events:RegisterEvent("MODIFIER_STATE_CHANGED")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
 events:RegisterEvent("AUCTION_HOUSE_SHOW")
 events:RegisterEvent("AUCTION_HOUSE_CLOSED")
@@ -322,6 +431,17 @@ events:SetScript("OnEvent", function(_, event, argument)
         end
         if argument == addonName or argument == "Blizzard_AuctionHouseUI" then
             CreateScanButton()
+        end
+    elseif event == "MODIFIER_STATE_CHANGED" then
+        if argument == "LSHIFT" or argument == "RSHIFT" then
+            for tooltip, data in pairs(pricedTooltips) do
+                if tooltip:IsShown() then
+                    local current = tooltip:GetPrimaryTooltipData()
+                    if not issecretvalue(current) and current == data then
+                        tooltip:RebuildFromTooltipInfo()
+                    end
+                end
+            end
         end
     elseif event == "PLAYER_ENTERING_WORLD" then
         local previousMarket = marketKey

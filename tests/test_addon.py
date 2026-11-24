@@ -54,8 +54,15 @@ class AuctionPriceLiteTests(unittest.TestCase):
             low, average = quote(1)
             assert(low == 101 and average == 1101 / 5)
             assert(quote(2) == 2 and quote(3) == nil)
-            local timestamp, hasAverages = AuctionPriceLite.GetScanTime()
-            assert(timestamp == now and hasAverages and changeCount == 2)
+            local timestamp, hasAverages, hasStock = AuctionPriceLite.GetScanTime()
+            assert(timestamp == now and hasAverages and hasStock and changeCount == 2)
+
+            local cost, found = AuctionPriceLite.GetItemCost(1, 3)
+            assert(cost == 501 and found == 3)
+            cost, found = AuctionPriceLite.GetItemCost(1, 6)
+            assert(cost == nil and found == 5)
+            cost, found = AuctionPriceLite.GetItemCost(3, 1)
+            assert(cost == nil and found == 0)
 
             SlashCmdList.AUCTIONPRICELITE("scan")
             assert(requests == 1)
@@ -87,6 +94,94 @@ class AuctionPriceLiteTests(unittest.TestCase):
             Tick()
             assert(quote(1) == 99 and quote(2) == nil and changeCount == 1)
             assert(messages[#messages]:find("listing count changed", 1, true))
+        ''')
+
+    def test_tooltip_prices_only_the_quantity_available_at_each_tier(self):
+        self.check(r'''
+            function issecretvalue() return false end
+            function SafeUnpack(args) return unpack(args) end
+            local shift, stackSize, redraws = false, 20, 0
+            IsShiftKeyDown = function() return shift end
+            C_CurrencyInfo = { GetCoinTextureString = tostring }
+            C_Container = {
+                GetContainerItemInfo = function(bag, slot)
+                    assert(bag == 0 and slot == 1)
+                    return { itemID = 1, stackCount = stackSize }
+                end,
+            }
+            local draw
+            TooltipDataProcessor.AddTooltipPostCall = function(_, fn) draw = fn end
+            Fire("ADDON_LOADED", "AuctionPriceLite")
+            local data, info = { id = 1 }, { getterName = "GetBagItem", getterArgs = { 0, 1 } }
+            GameTooltip = {
+                GetPrimaryTooltipData = function() return data end,
+                GetPrimaryTooltipInfo = function() return info end,
+                IsShown = function() return true end,
+                AddDoubleLine = function(self, left, right) self.lines[left] = right end,
+                RebuildFromTooltipInfo = function(self)
+                    redraws = redraws + 1
+                    self.lines = {}
+                    draw(self, data)
+                end,
+            }
+            local tooltip = GameTooltip
+            local function Scan(...)
+                rows = { ... }
+                SlashCmdList.AUCTIONPRICELITE("scan")
+                Receive()
+                Tick()
+            end
+
+            tooltip:RebuildFromTooltipInfo()
+            assert(tooltip.lines["AH buyout (each)"] == "99 (20 for ~1980)")
+            Scan({1, 999, 999 * 400}, {1, 1, 1})
+            tooltip:RebuildFromTooltipInfo()
+            assert(tooltip.lines["AH buyout (each)"] == "1 (20 for 7601) · 1 available")
+            assert(not tooltip.lines["Buy 20"])
+            shift = true
+            Fire("MODIFIER_STATE_CHANGED", "LSHIFT", 1)
+            assert(redraws == 3 and not tooltip.lines["Buy 20"])
+            assert(tooltip.lines["AH buyout (each)"] == "1 (20 for 7601) · 1 available")
+            assert(tooltip.lines["Buy 1,000"] == "399601 (~400 each)")
+            assert(not tooltip.lines["Typical ask"])
+            shift = false
+            Fire("MODIFIER_STATE_CHANGED", "LSHIFT", 0)
+            assert(not tooltip.lines["Buy 1,000"])
+            assert(tooltip.lines["AH buyout (each)"] == "1 (20 for 7601) · 1 available")
+
+            Fire("AUCTION_HOUSE_BROWSE_RESULTS_ADDED",
+                { {itemKey = {itemID = 1}, minPrice = 7} })
+            tooltip:RebuildFromTooltipInfo()
+            assert(tooltip.lines["AH buyout (each)"] == "7 (20 for 7601)")
+
+            Advance(901)
+            Scan({1, 2, 1000})
+            shift = true
+            tooltip:RebuildFromTooltipInfo()
+            assert(tooltip.lines["AH buyout (each)"] == "500 (18 short for 20) · 2 available")
+            assert(not tooltip.lines["Buy 1,000"])
+            assert(not tooltip.lines["Typical ask"])
+            Advance(86400)
+            Scan({1, 10, 4000})
+            Advance(86400)
+            Scan({1, 10, 9000})
+            tooltip:RebuildFromTooltipInfo()
+            assert(tooltip.lines["Typical ask"] == "500 each")
+            Advance(7 * 86400)
+            tooltip:RebuildFromTooltipInfo()
+            assert(not tooltip.lines["Typical ask"])
+
+            info = { getterName = "GetBuybackItem", getterArgs = { 1 } }
+            tooltip:RebuildFromTooltipInfo()
+            assert(not tooltip.lines["Buy 20"])
+            assert(tooltip.lines["AH buyout (each)"] == "900 · 10 available")
+
+            Advance(901)
+            Scan({1, 57, 57 * 270})
+            info = { getterName = "GetBagItem", getterArgs = { 0, 1 } }
+            stackSize, shift = 5, false
+            tooltip:RebuildFromTooltipInfo()
+            assert(tooltip.lines["AH buyout (each)"] == "270 (5 for 1350) · 57 available")
         ''')
 
     def test_market_switch_and_browse_quotes_keep_independent_snapshots(self):
