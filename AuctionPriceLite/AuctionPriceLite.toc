@@ -2,7 +2,7 @@
 ## Title: AuctionPriceLite
 ## Category: Auction House
 ## Notes: Scan the auction house and show the lowest recorded buyout in item tooltips.
-## Version: 0.3.2
+## Version: 0.3.5
 ## SavedVariables: AuctionPriceLiteDB
 ## X-License: GPL-3.0-or-later
 
