@@ -2,13 +2,32 @@ local addonName = ...
 local auctionHouse = C_AuctionHouse
 local events = CreateFrame("Frame")
 local scanCooldown = 15 * 60
+local readyTimeout = 15
+local slowReplyAfter = 60
+local replyTimeout = 180
 local rowsPerFrame = 1000
 local bulkQuantity = 1000
 local scanHistoryDays = 7
 local minTypicalDays = 3
+local scanTraceLimit = 5
 local pricedTooltips = {}
 local database, marketKey, scan, scanButton
+local timedOutScan
+local callingReplicate, lastOtherReplicateAt
 local pricesChanged = "AuctionPriceLite.PricesChanged"
+local throttleSignals = {
+    AUCTION_HOUSE_THROTTLED_SYSTEM_READY = "ready",
+    AUCTION_HOUSE_THROTTLED_MESSAGE_SENT = "sent",
+    AUCTION_HOUSE_THROTTLED_MESSAGE_QUEUED = "queued",
+    AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED = "dropped",
+    AUCTION_HOUSE_THROTTLED_MESSAGE_RESPONSE_RECEIVED = "response",
+}
+local auctionSignals = {
+    AUCTION_HOUSE_NEW_RESULTS_RECEIVED = "Regular Auction House results arrived.",
+    AUCTION_HOUSE_BROWSE_FAILURE = "The client reported a regular Auction House browse failure.",
+    AUCTION_HOUSE_DISABLED = "The client reported that the Auction House was disabled.",
+    AUCTION_HOUSE_SHOW_ERROR = "The client reported an Auction House error.",
+}
 
 local function CurrentSnapshot()
     return database and marketKey and database.snapshots[marketKey]
@@ -94,6 +113,58 @@ local function Print(message)
     DEFAULT_CHAT_FRAME:AddMessage("|cff62d6bbAuctionPriceLite|r " .. message)
 end
 
+local function TraceScan(message, group, attempt)
+    attempt = attempt or scan
+    local existing = group and attempt.traceGroups[group]
+    if existing then
+        existing.count = existing.count + 1
+        return
+    end
+    local entry = {
+        seconds = GetServerTime() - attempt.trace.startedAt,
+        message = message,
+        count = 1,
+    }
+    local entries = attempt.trace.entries
+    entries[#entries + 1] = entry
+    if group then attempt.traceGroups[group] = entry end
+end
+
+local function TraceClientState(phase, throttleReady)
+    local bufferRows = auctionHouse.GetNumReplicateItems()
+    local summary = ("%s. Throttle %s; listings buffer %s rows."):format(phase,
+        throttleReady and "ready" or "busy", tostring(bufferRows))
+    if GetNetStats then
+        local _, _, home, world = GetNetStats()
+        summary = summary .. (" Latency %s ms home / %s ms world."):format(tostring(home), tostring(world))
+    end
+    TraceScan(summary)
+end
+
+-- The API has no request token. This hook only observes other calls in this client session.
+local function OnReplicateItems()
+    if callingReplicate then return end
+    lastOtherReplicateAt = GetServerTime()
+    local attempt = scan or timedOutScan
+    if attempt then
+        TraceScan("Another caller invoked ReplicateItems in this session.", "otherReplicate", attempt)
+    end
+end
+
+local function PrintScanTrace(number)
+    local traces = database.scanTraces or {}
+    local trace = traces[#traces - number + 1]
+    if not trace then
+        Print("No saved scan trace at that position. Run Scan Prices to record an attempt.")
+        return
+    end
+    Print(("Scan trace %d · %s · %s"):format(number, date("%Y-%m-%d %H:%M:%S", trace.startedAt), trace.market))
+    for _, entry in ipairs(trace.entries) do
+        local suffix = entry.count > 1 and (" (×%d)"):format(entry.count) or ""
+        Print(("+%ds %s%s"):format(entry.seconds, entry.message, suffix))
+    end
+end
+
 local function CooldownRemaining(now)
     local lastRequest = database and database.lastReplyForRequestAt
     return lastRequest and math.max(0, lastRequest + scanCooldown - now) or 0
@@ -124,22 +195,25 @@ local function RefreshScanButton(button, elapsed)
     button:SetScript("OnUpdate", nil)
     if scan then
         button:Disable()
-        button:SetText("Scanning...")
+        button:SetText(scan.requestedAt and not scan.slow and "Scanning..." or "Waiting...")
     else
         button:Enable()
         button:SetText("Scan Prices")
     end
 end
 
-local function StopScan()
+local function StopScan(outcome)
+    TraceScan(outcome)
     scan = nil
     events:SetScript("OnUpdate", nil)
     if scanButton then RefreshScanButton(scanButton) end
 end
 
 local function ProcessRows()
-    if auctionHouse.GetNumReplicateItems() ~= scan.total then
-        StopScan()
+    local total = auctionHouse.GetNumReplicateItems()
+    if total ~= scan.total then
+        StopScan(("Listing count changed from %d to %s after reading %d rows."):format(
+            scan.total, tostring(total), scan.nextRow))
         Print("The Auction House listing count changed during the scan. Try again when the cooldown ends.")
         return
     end
@@ -177,6 +251,7 @@ local function ProcessRows()
 
     if scan.skipped > 0 and scan.items == 0 then
         Print("The scan returned incomplete prices. Try again when the cooldown ends.")
+        StopScan(("Incomplete scan. Skipped %d of %d rows."):format(scan.skipped, scan.total))
     else
         local averages, stock, medians = {}, {}, {}
         for itemID, volume in pairs(scan.volume) do
@@ -201,9 +276,50 @@ local function ProcessRows()
         if scan.skipped > 0 then
             Print(("Skipped %d incomplete listings."):format(scan.skipped))
         end
+        StopScan(("Saved %d item prices from %d rows. Skipped %d."):format(scan.items, scan.total, scan.skipped))
         EventRegistry:TriggerEvent(pricesChanged)
     end
-    StopScan()
+end
+
+local function SendScan()
+    local pending = scan
+    if not pending or pending.requestedAt or not auctionHouse.IsThrottledMessageSystemReady() then return end
+    pending.requestedAt = GetServerTime()
+    if scanButton then RefreshScanButton(scanButton) end
+    Print("Full scan requested. Keep the Auction House open.")
+    C_Timer.After(slowReplyAfter, function()
+        if scan ~= pending or pending.receivedAt then return end
+        TraceScan("Still waiting for listings.")
+        pending.slow = true
+        if scanButton then RefreshScanButton(scanButton) end
+        Print("Still waiting for the Auction House. Keep the window open for up to 2 more minutes.")
+    end)
+    C_Timer.After(replyTimeout, function()
+        if scan ~= pending or pending.receivedAt then return end
+        TraceClientState("At reply timeout", auctionHouse.IsThrottledMessageSystemReady())
+        timedOutScan = pending
+        if pending.emptyReply then
+            StopScan("Timed out after receiving only empty listings.")
+            Print("The Auction House returned no listings. Kept your saved prices.")
+        else
+            StopScan("Timed out without a listings reply.")
+            Print("The Auction House did not answer the full scan within 3 minutes. Kept your saved prices.")
+        end
+    end)
+    TraceClientState("Before request", true)
+    TraceScan("Calling C_AuctionHouse.ReplicateItems.")
+    callingReplicate = true
+    local ok, problem = pcall(auctionHouse.ReplicateItems)
+    callingReplicate = false
+    if not ok then
+        if scan == pending then
+            local detail = not issecretvalue(problem) and type(problem) == "string" and problem or "Details unavailable"
+            StopScan("ReplicateItems raised a Lua error: " .. detail:sub(1, 240))
+            Print("The full scan API raised an error. Use /aplite trace for details.")
+        end
+        return
+    end
+    if scan == pending then TraceScan("ReplicateItems call returned.") end
 end
 
 local function StartScan()
@@ -226,36 +342,54 @@ local function StartScan()
         Print("Full scan available in " .. FormatCooldown(remaining) .. ".")
         return
     end
-    if not auctionHouse.IsThrottledMessageSystemReady() then
-        Print("The Auction House is busy. Try again in a few seconds.")
-        return
-    end
-
-    local pending = { market = marketKey, requestedAt = now }
+    local trace = { startedAt = now, market = marketKey, entries = {} }
+    database.scanTraces = database.scanTraces or {}
+    local traces = database.scanTraces
+    traces[#traces + 1] = trace
+    if #traces > scanTraceLimit then table.remove(traces, 1) end
+    local pending = { market = marketKey, trace = trace, traceGroups = {} }
+    timedOutScan = nil
     scan = pending
+    if lastOtherReplicateAt and now - lastOtherReplicateAt <= scanCooldown then
+        TraceScan(("Another caller invoked ReplicateItems %d seconds before this attempt."):format(now - lastOtherReplicateAt))
+    end
+    SendScan()
+    if pending.requestedAt then return end
+    TraceScan("Waiting for the Auction House throttle to be ready.")
     if scanButton then RefreshScanButton(scanButton) end
-    Print("Full scan requested. Keep the Auction House open.")
-    C_Timer.After(60, function()
-        if scan == pending and not pending.receivedAt then
-            StopScan()
-            Print("No scan response. If you scanned recently, wait for the Auction House cooldown.")
+    Print("Waiting for the Auction House to accept a scan request.")
+    C_Timer.After(readyTimeout, function()
+        if scan == pending and not pending.requestedAt then
+            SendScan()
+        end
+        if scan == pending and not pending.requestedAt then
+            StopScan("Timed out waiting for the throttle. No scan request sent.")
+            Print("The Auction House stayed busy. No full scan request was sent.")
         end
     end)
-    auctionHouse.ReplicateItems()
 end
 
 local function ReceiveScan()
-    -- The client also fires this event when individual replicated items finish loading.
-    -- A full scan needs only the first notification to start reading the listing buffer.
-    if not scan or scan.receivedAt then return end
-
-    local total = auctionHouse.GetNumReplicateItems()
-    if not total or total < 0 then
-        StopScan()
-        Print("The Auction House returned an invalid scan.")
+    if not scan and timedOutScan then
+        local total = auctionHouse.GetNumReplicateItems()
+        TraceScan(("Shared listings update after timeout. Buffer has %s rows."):format(tostring(total)),
+            "late", timedOutScan)
         return
     end
+    -- The client also fires this event when individual replicated items finish loading.
+    -- A full scan needs only the first notification to start reading the listing buffer.
+    if not scan or not scan.requestedAt or scan.receivedAt then return end
+
+    local total = auctionHouse.GetNumReplicateItems()
+    if not total or total <= 0 then
+        TraceScan(("Listings update returned %s rows."):format(tostring(total)), "empty")
+        scan.emptyReply = true
+        return
+    end
+    TraceScan(("Listings update returned %d rows."):format(total))
     scan.receivedAt = GetServerTime()
+    scan.slow = nil
+    if scanButton then RefreshScanButton(scanButton) end
     database.lastReplyForRequestAt = scan.requestedAt
     scan.total = total
     scan.nextRow = 0
@@ -392,8 +526,11 @@ end
 
 local function HandleSlashCommand(input)
     local command = input:match("^%s*(.-)%s*$"):lower()
+    local traceNumber = command:match("^trace%s+([1-5])$")
     if command == "scan" then
         StartScan()
+    elseif command == "trace" or traceNumber then
+        PrintScanTrace(tonumber(traceNumber) or 1)
     elseif command == "status" then
         local snapshot = CurrentSnapshot()
         if snapshot and snapshot.scannedAt then
@@ -404,15 +541,18 @@ local function HandleSlashCommand(input)
             Print("No saved prices for this market. Click Scan Prices or open an item in Auction House results.")
         end
     else
-        Print("/aplite scan starts a scan. /aplite status shows when the last scan ran.")
+        Print("/aplite scan starts a scan. /aplite status shows the last scan time. /aplite trace shows the last attempt.")
     end
 end
 
 events:RegisterEvent("ADDON_LOADED")
 events:RegisterEvent("MODIFIER_STATE_CHANGED")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
+events:RegisterEvent("PLAYER_LOGOUT")
 events:RegisterEvent("AUCTION_HOUSE_SHOW")
 events:RegisterEvent("AUCTION_HOUSE_CLOSED")
+for event in pairs(throttleSignals) do events:RegisterEvent(event) end
+for event in pairs(auctionSignals) do events:RegisterEvent(event) end
 events:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
 events:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
 events:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
@@ -425,6 +565,7 @@ events:SetScript("OnEvent", function(_, event, argument)
         if argument == addonName then
             AuctionPriceLiteDB = AuctionPriceLiteDB or { snapshots = {} }
             database = AuctionPriceLiteDB
+            if hooksecurefunc then hooksecurefunc(auctionHouse, "ReplicateItems", OnReplicateItems) end
             TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, AddTooltipPrice)
             SLASH_AUCTIONPRICELITE1 = "/aplite"
             SlashCmdList.AUCTIONPRICELITE = HandleSlashCommand
@@ -453,13 +594,33 @@ events:SetScript("OnEvent", function(_, event, argument)
         else
             marketKey = nil
         end
-        if previousMarket ~= marketKey then EventRegistry:TriggerEvent(pricesChanged) end
+        if previousMarket ~= marketKey then
+            timedOutScan = nil
+            if scan then StopScan("Market changed before the scan finished.") end
+            EventRegistry:TriggerEvent(pricesChanged)
+        end
     elseif event == "AUCTION_HOUSE_SHOW" then
         CreateScanButton()
     elseif event == "AUCTION_HOUSE_CLOSED" then
+        timedOutScan = nil
         if scan then
-            StopScan()
+            StopScan("Auction House closed before the scan finished.")
             Print("Scan canceled because the Auction House closed.")
+        end
+    elseif event == "PLAYER_LOGOUT" then
+        if scan then StopScan("Session ended before the scan finished.") end
+    elseif throttleSignals[event] then
+        local attempt = scan or timedOutScan
+        if attempt then TraceScan("Shared AH throttle signal: " .. throttleSignals[event], event, attempt) end
+        if event == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then SendScan() end
+    elseif auctionSignals[event] then
+        local attempt = scan or timedOutScan
+        if attempt then
+            local message = auctionSignals[event]
+            if event == "AUCTION_HOUSE_SHOW_ERROR" and not issecretvalue(argument) and type(argument) == "number" then
+                message = ("The client reported Auction House error code %d."):format(argument)
+            end
+            TraceScan(message, message, attempt)
         end
     elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
         ReceiveScan()

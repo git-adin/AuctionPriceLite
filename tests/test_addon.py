@@ -25,7 +25,9 @@ class AuctionPriceLiteTests(unittest.TestCase):
 
             marketOpen, throttleReady = true, false
             scan("scan")
-            assert(requests == 0 and messages[#messages]:find("Auction House is busy", 1, true))
+            assert(requests == 0 and messages[#messages]:find("Waiting for", 1, true))
+            Advance(15)
+            assert(requests == 0 and messages[#messages]:find("No full scan request was sent", 1, true))
 
             throttleReady, mode = true, 0
             EnterWorld()
@@ -82,11 +84,11 @@ class AuctionPriceLiteTests(unittest.TestCase):
             assert(quote(1) == 99 and changeCount == 1)
 
             scan("scan")
-            Advance(60)
+            Advance(180)
             Receive()
             Tick()
             assert(quote(1) == 99 and changeCount == 1)
-            assert(messages[#messages]:find("No scan response", 1, true))
+            assert(messages[#messages]:find("did not answer", 1, true))
 
             scan("scan")
             Receive()
@@ -94,6 +96,150 @@ class AuctionPriceLiteTests(unittest.TestCase):
             Tick()
             assert(quote(1) == 99 and quote(2) == nil and changeCount == 1)
             assert(messages[#messages]:find("listing count changed", 1, true))
+        ''')
+
+    def test_busy_request_is_sent_once_when_ready_and_catches_a_late_reply(self):
+        self.check(r'''
+            local scan = SlashCmdList.AUCTIONPRICELITE
+            local quote = AuctionPriceLite.GetItemPrice
+            throttleReady = false
+            scan("scan")
+            Fire("REPLICATE_ITEM_LIST_UPDATE")
+            Fire("AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
+            assert(requests == 0 and quote(1) == 99)
+            Advance(5)
+            throttleReady = true
+            Fire("AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
+            Fire("AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
+            Advance(60)
+            assert(requests == 1 and quote(1) == 99)
+            assert(messages[#messages]:find("Still waiting", 1, true))
+            scan("scan")
+            assert(requests == 1)
+            Advance(90)
+            rows = { {1, 1, 201} }
+            Receive()
+            Tick()
+            Advance(30)
+            assert(quote(1) == 201 and changeCount == 2)
+            assert(messages[#messages]:find("Scan complete", 1, true))
+            scan("scan")
+            assert(requests == 1 and messages[#messages]:find("12:00", 1, true))
+        ''')
+
+    def test_empty_reply_cannot_erase_prices_and_can_be_followed_by_a_valid_reply(self):
+        self.check(r'''
+            local scan = SlashCmdList.AUCTIONPRICELITE
+            local quote = AuctionPriceLite.GetItemPrice
+            scan("scan")
+            Receive()
+            Tick()
+            assert(quote(1) == 99 and changeCount == 1)
+            Advance(180)
+            assert(quote(1) == 99 and AuctionPriceLiteDB.lastReplyForRequestAt == nil)
+            assert(messages[#messages]:find("returned no listings", 1, true))
+
+            scan("scan")
+            Receive()
+            rows = { {1, 1, 201} }
+            Fire("REPLICATE_ITEM_LIST_UPDATE")
+            Tick()
+            assert(requests == 2 and quote(1) == 201 and changeCount == 2)
+        ''')
+
+    def test_closing_auction_house_cancels_a_queued_request(self):
+        self.check(r'''
+            throttleReady = false
+            SlashCmdList.AUCTIONPRICELITE("scan")
+            Fire("AUCTION_HOUSE_CLOSED")
+            throttleReady = true
+            Fire("AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
+            Advance(180)
+            assert(requests == 0 and AuctionPriceLite.GetItemPrice(1) == 99)
+        ''')
+
+    def test_scan_trace_keeps_recent_attempts_and_records_late_events(self):
+        self.check(r'''
+            local command = SlashCmdList.AUCTIONPRICELITE
+            command("trace")
+            assert(messages[#messages]:find("No saved scan trace", 1, true))
+            command("scan")
+            for i = 1, 100 do Fire("AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED") end
+            Advance(60)
+            Advance(120)
+            local trace = AuctionPriceLiteDB.scanTraces[1]
+            local entries = trace.entries
+            assert(trace.market == "1:15:Horde" and trace.startedAt == 10000)
+            assert(entries[1].message:find("Throttle ready", 1, true))
+            assert(entries[2].message:find("Calling C_AuctionHouse.ReplicateItems", 1, true))
+            assert(entries[3].message:find("call returned", 1, true))
+            assert(entries[4].count == 100 and entries[4].message:find("dropped", 1, true))
+            assert(entries[5].seconds == 60 and entries[6].seconds == 180)
+            assert(entries[7].message:find("Timed out without", 1, true))
+            Advance(5)
+            rows = { {1, 1, 201} }
+            Receive()
+            Tick()
+            assert(entries[8].seconds == 185 and entries[8].message:find("Buffer has 1 rows", 1, true))
+            assert(AuctionPriceLite.GetItemPrice(1) == 99)
+            command("trace")
+            assert(messages[#messages]:find("+185s", 1, true))
+
+            for i = 1, 5 do
+                Advance(1)
+                command("scan")
+                Fire("PLAYER_LOGOUT")
+            end
+            assert(#AuctionPriceLiteDB.scanTraces == 5 and AuctionPriceLiteDB.scanTraces[1] ~= trace)
+            command("trace 5")
+            assert(messages[#messages]:find("Session ended", 1, true))
+
+            command("scan")
+            Receive()
+            Tick()
+            command("trace")
+            assert(messages[#messages]:find("Saved 1 item prices from 1 rows", 1, true))
+        ''')
+
+    def test_scan_trace_distinguishes_other_calls_from_its_own(self):
+        self.check(r'''
+            function issecretvalue(value) return value == "secret" end
+            function GetNetStats() return 0, 0, 30, 45 end
+            function hooksecurefunc(target, key, callback)
+                local original = target[key]
+                target[key] = function()
+                    original()
+                    callback()
+                end
+            end
+            Fire("ADDON_LOADED", "AuctionPriceLite")
+            local command = SlashCmdList.AUCTIONPRICELITE
+            C_AuctionHouse.ReplicateItems()
+            Advance(8)
+            command("scan")
+            Advance(4)
+            Fire("AUCTION_HOUSE_NEW_RESULTS_RECEIVED")
+            Fire("AUCTION_HOUSE_SHOW_ERROR", 6)
+            Fire("AUCTION_HOUSE_SHOW_ERROR", "secret")
+            C_AuctionHouse.ReplicateItems()
+            Advance(180)
+            local messages = {}
+            for _, entry in ipairs(AuctionPriceLiteDB.scanTraces[1].entries) do
+                messages[entry.message] = entry.count
+            end
+            assert(messages["Another caller invoked ReplicateItems 8 seconds before this attempt."] == 1)
+            assert(messages["Another caller invoked ReplicateItems in this session."] == 1)
+            assert(messages["Regular Auction House results arrived."] == 1)
+            assert(messages["The client reported Auction House error code 6."] == 1)
+            assert(messages["The client reported an Auction House error."] == 1)
+            assert(messages["Before request. Throttle ready; listings buffer 0 rows. Latency 30 ms home / 45 ms world."] == 1)
+            assert(messages["At reply timeout. Throttle ready; listings buffer 0 rows. Latency 30 ms home / 45 ms world."] == 1)
+            assert(requests == 3 and AuctionPriceLite.GetItemPrice(1) == 99)
+
+            C_AuctionHouse.ReplicateItems = function() error("synthetic call failure") end
+            command("scan")
+            command("trace")
+            assert(_G.messages[#_G.messages]:find("synthetic call failure", 1, true))
         ''')
 
     def test_tooltip_prices_only_the_quantity_available_at_each_tier(self):

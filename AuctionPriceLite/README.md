@@ -63,3 +63,17 @@ scan leaves the previous prices available.
 The Scan Prices button shows a countdown when AuctionPriceLite knows the
 remaining full-scan cooldown. Scans started by other addons can also trigger
 the Auction House cooldown.
+
+If the Auction House is busy when you click Scan Prices, the addon waits up to
+15 seconds to send the request. Once sent, a full scan can wait up to three
+minutes for listings while the Auction House remains open. A failed or empty
+response keeps the saved prices available. Normal item lookups can still update
+individual prices when they succeed.
+
+Use `/aplite trace` to see the latest scan attempt, or `/aplite trace 2` through
+`/aplite trace 5` for earlier attempts. The last five traces are saved locally
+and report timing, listing counts, latency, and Auction House signals. They
+also record regular search results and errors observed while a scan is pending
+and other full-scan calls observed in the current UI session. The addon records
+these events without issuing extra queries. WoW's full-scan API has no request
+ID or rejection reason, so shared signals help narrow down a timeout.
