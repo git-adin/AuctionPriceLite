@@ -501,8 +501,12 @@ local function AddTooltipPrice(tooltip, data)
     if not price then return end
 
     local text = FormatPrice(price)
+    local tiers = snapshot.stock and snapshot.stock[data.id]
+    local cheapest = tiers and tiers[1]
+    -- A newer lookup can replace the unit price without replacing the scanned stock.
+    local matchesScan = cheapest and math.ceil(cheapest[1]) == price
     local quantity = GetHoveredStackCount(tooltip, data.id)
-    if not issecretvalue(quantity) and quantity and quantity > 1 then
+    if not issecretvalue(quantity) and quantity and quantity > 1 and (matchesScan or not snapshot.stock) then
         local cost, found = AuctionPriceLite.GetItemCost(data.id, quantity)
         if cost then
             text = ("%s (%d for %s)"):format(text, quantity, FormatPrice(cost))
@@ -512,9 +516,7 @@ local function AddTooltipPrice(tooltip, data)
             text = ("%s (%d for ~%s)"):format(text, quantity, FormatPrice(price * quantity))
         end
     end
-    local tiers = snapshot.stock and snapshot.stock[data.id]
-    local cheapest = tiers and tiers[1]
-    if cheapest and math.ceil(cheapest[1]) == price then
+    if matchesScan then
         text = ("%s · %d available"):format(text, cheapest[2])
     end
     tooltip:AddDoubleLine("AH buyout (each)", text, 0.39, 0.84, 0.73, 1, 1, 1)

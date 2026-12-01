@@ -15,8 +15,10 @@ House on demand and adds a single buyout line to item tooltips.
    Type `/aplite status` to see the scan time and item count.
 
 The stack total uses the cheapest scanned listings first and shows a shortfall
-if they cannot fill the stack. If there is no scan with stock data yet, a tilde
-marks the estimate calculated from the saved per-item price.
+if they cannot fill the stack. If a lookup changes the saved per-item price,
+the tooltip shows the new price on its own until a full scan supplies matching
+stock. If there is no scan with stock data yet, a tilde marks the estimate
+calculated from the saved per-item price.
 With **Shift**, **Buy 1,000** shows the total and average per unit when the scan
 found at least 1,000 units. Estimates from a scan assume you can buy the required
 number of units. Current listings and purchase quantities can differ.
