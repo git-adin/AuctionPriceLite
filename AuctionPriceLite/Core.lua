@@ -506,12 +506,14 @@ local function AddTooltipPrice(tooltip, data)
     -- A newer lookup can replace the unit price without replacing the scanned stock.
     local matchesScan = cheapest and math.ceil(cheapest[1]) == price
     local quantity = GetHoveredStackCount(tooltip, data.id)
-    if not issecretvalue(quantity) and quantity and quantity > 1 and (matchesScan or not snapshot.stock) then
-        local cost, found = AuctionPriceLite.GetItemCost(data.id, quantity)
-        if cost then
-            text = ("%s (%d for %s)"):format(text, quantity, FormatPrice(cost))
-        elseif found then
-            text = ("%s (%d short for %d)"):format(text, quantity - found, quantity)
+    if not issecretvalue(quantity) and quantity and quantity > 1 then
+        if matchesScan then
+            local cost, found = AuctionPriceLite.GetItemCost(data.id, quantity)
+            if cost then
+                text = ("%s (%d for %s)"):format(text, quantity, FormatPrice(cost))
+            else
+                text = ("%s (%d short for %d)"):format(text, quantity - found, quantity)
+            end
         else
             text = ("%s (%d for ~%s)"):format(text, quantity, FormatPrice(price * quantity))
         end
