@@ -298,13 +298,13 @@ class AuctionPriceLiteTests(unittest.TestCase):
             Fire("AUCTION_HOUSE_BROWSE_RESULTS_ADDED",
                 { {itemKey = {itemID = 1}, minPrice = 7} })
             tooltip:RebuildFromTooltipInfo()
-            assert(tooltip.lines["AH buyout (each)"] == "7")
+            assert(tooltip.lines["AH buyout (each)"] == "7 (20 for ~140)")
             assert(not tooltip.lines["Buy 20"])
 
             Fire("AUCTION_HOUSE_BROWSE_RESULTS_ADDED",
                 { {itemKey = {itemID = 1}, minPrice = 8000} })
             tooltip:RebuildFromTooltipInfo()
-            assert(tooltip.lines["AH buyout (each)"] == "8000")
+            assert(tooltip.lines["AH buyout (each)"] == "8000 (20 for ~160000)")
 
             Advance(901)
             Scan({1, 2, 1000})
