@@ -319,7 +319,9 @@ class AuctionPriceLiteTests(unittest.TestCase):
             Scan({1, 10, 9000})
             tooltip:RebuildFromTooltipInfo()
             assert(tooltip.lines["Typical ask"] == "500 each")
+            assert(AuctionPriceLite.GetTypicalAsk(1) == 500)
             Advance(7 * 86400)
+            assert(AuctionPriceLite.GetTypicalAsk(1) == nil)
             tooltip:RebuildFromTooltipInfo()
             assert(not tooltip.lines["Typical ask"])
 

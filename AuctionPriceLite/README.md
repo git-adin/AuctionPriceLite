@@ -50,6 +50,8 @@ Other addons can read the active market with
 and `AuctionPriceLite.GetScanTime()` (timestamp, whether averages were saved, and
 whether stock was saved).
 Either price can be unavailable.
+`AuctionPriceLite.GetTypicalAsk(itemID)` returns the median daily ask in copper for the active market over seven UTC days. It requires at least three observed days. Each full scan replaces that day's observation.
+
 `AuctionPriceLite.GetItemCost(itemID, quantity)` returns the estimated total
 in copper and the quantity found, up to the requested quantity. A shortfall
 returns a nil cost and the quantity found. Markets without a full stock scan
