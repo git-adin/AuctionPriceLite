@@ -78,6 +78,10 @@ end
 
 -- Prices are in copper. Older snapshots and lookup-only items lack a full-scan average.
 AuctionPriceLite = {
+    GetTypicalAsk = function(itemID)
+        local snapshot = CurrentSnapshot()
+        if snapshot then return TypicalAsk(snapshot, itemID) end
+    end,
     GetItemPrice = function(itemID)
         local snapshot = CurrentSnapshot()
         if not snapshot then return end
